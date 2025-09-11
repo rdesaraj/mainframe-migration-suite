@@ -37,7 +37,7 @@ def update_job_status(job_id: str, status: str, message: str = None) -> None:
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     """
-    Aggregates results from all chunks and generates individual AWS artifacts
+    Collate chunk summaries and perform cross-chunk analysis
     """
     print("=== RESULT AGGREGATOR LAMBDA HANDLER STARTED ===")
     
@@ -49,7 +49,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         chunk_results = event.get('chunk_results', [])
         
         print(f"[JOB] ID: {job_id}, Bucket: {bucket_name}, Path: {output_path}")
-        print(f"[AGGREGATION] Processing {len(chunk_results)} chunk results")
+        print(f"[AGGREGATION] Processing {len(chunk_results)} chunk summaries")
         
         # Validate required parameters
         if not all([job_id, bucket_name, output_path]):
@@ -58,110 +58,105 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return {'status': 'error', 'error': error_message}
         
         # Update job status
-        update_job_status(job_id, 'AGGREGATING', f"Combining results from {len(chunk_results)} chunks")
+        update_job_status(job_id, 'AGGREGATING', f"Collating summaries from {len(chunk_results)} chunks and performing cross-chunk analysis")
         
-        # Initialize aggregated results
-        aggregated = {}
+        # Collect all chunk summaries
+        all_summaries = []
         
-        # Process each chunk result
         for result in chunk_results:
             if result.get('status') == 'error':
                 print(f"[AGGREGATION] Skipping failed chunk {result.get('chunk_index')}")
                 continue
                 
-            # Get the result from S3
-            result_key = result.get('result_key')
-            if not result_key:
-                print(f"[AGGREGATION] Missing result_key in chunk result: {result}")
+            # Get the summary from S3 using summary_key from new ChunkProcessor format
+            summary_key = result.get('summary_key')
+            if not summary_key:
+                print(f"[AGGREGATION] Missing summary_key in chunk result: {result}")
                 continue
                 
             try:
-                response = s3_client.get_object(Bucket=bucket_name, Key=result_key)
-                chunk_data = json.loads(response['Body'].read().decode('utf-8'))
+                response = s3_client.get_object(Bucket=bucket_name, Key=summary_key)
+                summary_content = response['Body'].read().decode('utf-8')
                 
                 chunk_index = result.get('chunk_index')
-                service_contents = chunk_data
+                all_summaries.append(f"## CHUNK {chunk_index} ANALYSIS\n\n{summary_content}")
+                print(f"[AGGREGATION] Collected summary from chunk {chunk_index} ({len(summary_content)} chars)")
                 
-                if isinstance(service_contents, dict):
-                    print(f"[AGGREGATION] Processing chunk {chunk_index} with {len(service_contents)} service types")
-                    
-                    # Merge into aggregated results
-                    for service_type, content in service_contents.items():
-                        if service_type not in aggregated:
-                            aggregated[service_type] = content
-                            print(f"[AGGREGATION] Added new service type: {service_type}")
-                        else:
-                            aggregated[service_type] += f"\n\n### Additional Analysis from Chunk {chunk_index}\n\n{content}"
-                            print(f"[AGGREGATION] Appended content to existing service type: {service_type}")
-                else:
-                    print(f"[AGGREGATION] Unexpected format for chunk data: {type(service_contents)}")
             except Exception as e:
-                print(f"[ERROR] Failed to process chunk result {result_key}: {str(e)}")
+                print(f"[ERROR] Failed to read summary {summary_key}: {str(e)}")
                 continue
         
-        # Create aws_artifacts subfolder
-        aws_artifacts_path = f"{output_path}/aws_artifacts"
+        # Combine all summaries
+        combined_summaries = "\n\n" + "="*80 + "\n\n".join(all_summaries)
         
-        # Save each service content to a separate file
-        uploaded_files = []
+        # Create comprehensive analysis prompt with cross-chunk analysis
+        analysis_prompt = f"""Please analyze the following mainframe documentation summaries and provide comprehensive modernization recommendations with structured AWS implementations.
+
+**CROSS-CHUNK ANALYSIS REQUIRED:**
+Perform cross-chunk analysis to identify:
+- Common patterns and shared components across chunks
+- Integration points between different system components
+- Consolidated data models and shared services
+- Unified security and compliance requirements
+- End-to-end workflow orchestration needs
+
+**CHUNK SUMMARIES TO ANALYZE:**
+{combined_summaries}
+
+**REQUIRED OUTPUT:**
+Provide a complete modernization solution organized by AWS service categories. Create specific implementation files for each service category with cross-chunk integration considerations.
+
+Focus on:
+- Production-ready, secure implementations
+- Cross-chunk component integration
+- Unified data architecture
+- End-to-end workflow orchestration
+- Consolidated security model
+- Cost optimization strategies
+- Migration-specific considerations for mainframe workloads
+
+Provide complete, deployable code for each component with proper cross-system integration.
+"""
         
-        for service_type, content in aggregated.items():
-            if not content.strip():
-                continue
-                
-            # Determine file extension
-            if service_type == "CLOUDFORMATION":
-                file_extension = ".yaml"
-            elif service_type in ["IAM_ROLES", "DYNAMODB"]:
-                file_extension = ".json"
-            elif service_type == "README":
-                file_extension = ".md"
-            else:
-                file_extension = ".txt"
-                
-            service_filename = f"{service_type.lower()}{file_extension}"
-            service_key = f"{aws_artifacts_path}/{service_filename}"
-            
-            print(f"[S3] Uploading {service_type} content ({len(content):,} chars) to {service_key}")
-            
-            s3_client.put_object(
-                Bucket=bucket_name,
-                Key=service_key,
-                Body=content.encode('utf-8')
-            )
-            
-            uploaded_files.append({
-                "service_type": service_type,
-                "s3_location": f"s3://{bucket_name}/{service_key}",
-                "size_bytes": len(content.encode('utf-8'))
-            })
-        
-        # Save consolidated analysis
-        consolidated_key = f"{output_path}/analysis/consolidated-analysis.json"
+        # Save the aggregated analysis prompt for Analysis Lambda
+        full_prompt_key = f"{output_path}/{job_id}/aggregated_analysis_prompt.txt"
+        print(f"[S3] Saving aggregated analysis prompt to: {full_prompt_key}")
         s3_client.put_object(
             Bucket=bucket_name,
-            Key=consolidated_key,
-            Body=json.dumps(aggregated, indent=2)
+            Key=full_prompt_key,
+            Body=analysis_prompt.encode('utf-8'),
+            ContentType='text/plain'
         )
         
         # Update job status
-        update_job_status(job_id, 'COMPLETED', f"Successfully analyzed using chunking and created {len(uploaded_files)} service-specific files")
+        status_message = f"Aggregated {len(chunk_results)} chunk summaries and prepared cross-chunk analysis prompt"
+        update_job_status(job_id, 'AGGREGATED', status_message)
+        
+        print(f"[SUCCESS] Aggregation completed: {len(chunk_results)} chunks processed")
         
         return {
-            'status': 'success',
             'job_id': job_id,
             'bucket_name': bucket_name,
+            'full_prompt_key': full_prompt_key,  # For Analysis Lambda
             'output_path': output_path,
-            'files': uploaded_files,
-            'chunked_processing': True
+            'status': 'success',
+            'chunks_processed': len(chunk_results),
+            'cross_chunk_analysis': True,
+            'message': status_message
         }
         
     except Exception as e:
-        error_message = f"Error aggregating results: {str(e)}"
+        error_message = f"Result aggregation failed: {str(e)}"
         print(f"[ERROR] {error_message}")
         print(traceback.format_exc())
         
         if 'job_id' in event:
-            update_job_status(event['job_id'], 'ERROR', error_message)
+            update_job_status(event['job_id'], 'FAILED', error_message)
         
-        return {'status': 'error', 'error': str(e)}
+        return {
+            'job_id': job_id if 'job_id' in locals() else None,
+            'bucket_name': bucket_name if 'bucket_name' in locals() else None,
+            'output_path': output_path if 'output_path' in locals() else None,
+            'status': 'FAILED',
+            'error': error_message
+        }

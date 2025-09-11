@@ -851,6 +851,21 @@ Resources:
                 }
               },
               "OutputPath": "$.Payload",
+              "Next": "AnalyzeAggregatedContent"
+            },
+            "AnalyzeAggregatedContent": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${AnalysisLambda.Arn}",
+                "Payload": {
+                  "job_id.$": "$.job_id",
+                  "bucket_name.$": "$.bucket_name",
+                  "full_prompt_key.$": "$.full_prompt_key",
+                  "output_path.$": "$.output_path"
+                }
+              },
+              "OutputPath": "$.Payload",
               "Next": "UpdateStatus"
             },
             "UpdateStatus": {

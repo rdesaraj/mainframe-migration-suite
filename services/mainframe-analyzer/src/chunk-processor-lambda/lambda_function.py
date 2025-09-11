@@ -704,67 +704,85 @@ def parse_llm_response_by_service(llm_response: str) -> Dict[str, str]:
     
     return service_contents
 
-def process_chunk_with_streaming(chunk_content: str, bucket_name: str, output_path: str, chunk_index: int) -> Dict[str, Any]:
+def process_chunk_with_summary(chunk_content: str, bucket_name: str, output_path: str, chunk_index: int) -> Dict[str, Any]:
     """
-    Process a chunk using streaming file extraction with enhanced prompting
+    Process a chunk by generating a detailed summary with all important details intact
     """
-    print(f"[STREAMING] Starting streaming file extraction for chunk {chunk_index}")
-    
-    # Create the streaming extractor for this chunk
-    extractor = ChunkStreamingExtractor(bucket_name, f"{output_path}/aws-artifacts", chunk_index)
+    print(f"[CHUNK] Starting detailed summary generation for chunk {chunk_index}")
     
     try:
-        # Create enhanced analysis prompt for chunk processing
-        enhanced_prompt = f"""
-Please analyze the following mainframe documentation chunk and provide comprehensive modernization recommendations with structured AWS implementations:
+        # Create detailed summary prompt
+        summary_prompt = f"""You are an expert technical analyst. Create a comprehensive summary of this mainframe documentation chunk that preserves ALL important technical details for AWS modernization.
 
-CHUNK CONTENT:
+**CONTENT TO ANALYZE:**
 {chunk_content}
 
-Please provide a complete modernization solution for this specific chunk, organized by AWS service categories. Create specific implementation files for each service category found in this chunk:
+**REQUIRED OUTPUT:**
+Provide a detailed technical summary that includes:
 
-1. **Lambda Functions**: Create Python Lambda functions for business logic migration
-2. **IAM Roles**: Define security roles and policies for each service
-3. **DynamoDB**: Design NoSQL table structures for data migration
-4. **S3**: Configure storage buckets and lifecycle policies
-5. **Step Functions**: Orchestrate complex workflows
-6. **API Gateway**: Create REST/GraphQL APIs for external interfaces
-7. **CloudFormation**: Infrastructure as Code templates
-8. **Documentation**: README, architecture diagrams, and implementation reasoning
+1. **BUSINESS FUNCTIONS & PROCESSES**
+   - Core business logic and workflows
+   - Data processing patterns and rules
+   - Integration points and dependencies
 
-Focus on:
-- Production-ready, secure implementations specific to this chunk
-- Best practices for each AWS service
-- Proper error handling and monitoring
-- Integration points with other chunks
-- Migration-specific considerations for mainframe workloads in this chunk
+2. **TECHNICAL COMPONENTS**
+   - Programs, modules, and their relationships
+   - Database schemas and data structures
+   - File formats and I/O operations
+   - Error handling and validation logic
 
-Provide complete, deployable code for each component found in this chunk.
-"""
+3. **MODERNIZATION OPPORTUNITIES**
+   - AWS services that map to each component
+   - Serverless architecture patterns
+   - Data migration requirements
+   - API and integration strategies
+
+4. **IMPLEMENTATION DETAILS**
+   - Specific algorithms and calculations
+   - Business rules and validation criteria
+   - Performance requirements and constraints
+   - Security and compliance considerations
+
+CRITICAL: Preserve all technical details, code snippets, data structures, and business logic. This summary will be used for cross-chunk analysis and AWS artifact generation."""
+
+        # Generate summary using LLM
+        summary = call_llm_converse(summary_prompt, timeout_seconds=120)
         
-        # Process streaming response and extract files
-        streaming_result = extractor.process_streaming_response(enhanced_prompt)
+        if summary.startswith("Error:"):
+            return {'status': 'error', 'error': summary}
         
-        if streaming_result['status'] == 'error':
-            return {'status': 'error', 'error': streaming_result['error']}
+        # Save summary to S3
+        summary_key = f"{output_path}/chunk-summaries/chunk_{chunk_index}_summary.md"
+        s3_client.put_object(
+            Bucket=bucket_name,
+            Key=summary_key,
+            Body=summary.encode('utf-8'),
+            ContentType='text/markdown'
+        )
+        
+        print(f"[SUMMARY] Generated {len(summary)} character detailed summary for chunk {chunk_index}")
         
         return {
             'status': 'success',
             'chunk_index': chunk_index,
-            'total_files_created': streaming_result['total_files_created'],
-            'files_by_section': streaming_result['files_by_section'],
-            'all_files': streaming_result['all_files']
+            'summary_key': summary_key,
+            'summary_length': len(summary),
+            'processing_type': 'detailed_summary'
         }
         
     except Exception as e:
-        return {'status': 'error', 'error': str(e)}
+        error_msg = f"Chunk processing failed: {str(e)}"
+        print(f"[ERROR] {error_msg}")
+        return {
+            'chunk_index': chunk_index,
+            'status': 'error',
+            'error': error_msg
+        }
 
-def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+def lambda_handler(event, context):
     """
-    Enhanced chunk processor with streaming file extraction capabilities.
+    Lambda handler for processing chunks with detailed summaries
     """
-    print("=== ENHANCED CHUNK PROCESSOR LAMBDA HANDLER STARTED ===")
-    
     try:
         # Extract parameters from the event
         job_id = event.get('job_id')
@@ -773,10 +791,9 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         chunk_index = event.get('chunk_index')
         total_chunks = event.get('total_chunks')
         output_path = event.get('output_path')
-        use_streaming = event.get('use_streaming', True)  # Default to streaming
         
         print(f"[JOB] ID: {job_id}, Chunk: {chunk_index}/{total_chunks}")
-        print(f"[CONFIG] Streaming extraction enabled: {use_streaming}")
+        print(f"[CONFIG] Detailed summary generation enabled")
         
         # Validate required parameters
         if not all([job_id, bucket_name, chunk_key, chunk_index, total_chunks]):
@@ -784,42 +801,31 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return {'status': 'error', 'error': error_message}
         
         # Update job status
-        update_job_status(job_id, 'PROCESSING', f"Processing chunk {chunk_index} of {total_chunks} with streaming extraction")
+        update_job_status(job_id, 'PROCESSING', f"Processing chunk {chunk_index} of {total_chunks} with detailed summary generation")
         
         # Get the chunk content from S3
         response = s3_client.get_object(Bucket=bucket_name, Key=chunk_key)
         chunk_content = response['Body'].read().decode('utf-8')
         
-        if use_streaming:
-            # Use streaming file extraction for this chunk
-            print(f"[PROCESSING] Using streaming file extraction for chunk {chunk_index}")
-            
-            streaming_result = process_chunk_with_streaming(chunk_content, bucket_name, output_path, chunk_index)
-            
-            if streaming_result['status'] == 'error':
-                error_message = f"Error in streaming analysis for chunk {chunk_index}: {streaming_result['error']}"
-                print(f"[ERROR] {error_message}")
-                return {'status': 'error', 'error': error_message}
-            
-            # Save chunk results summary
-            result_key = f"{output_path}/aws-artifacts/results/chunk_{chunk_index}_streaming_results.json"
-            s3_client.put_object(
-                Bucket=bucket_name,
-                Key=result_key,
-                Body=json.dumps(streaming_result, indent=2).encode('utf-8')
-            )
-            
-            return {
-                'status': 'success',
-                'job_id': job_id,
-                'chunk_index': chunk_index,
-                'total_chunks': total_chunks,
-                'result_key': result_key,
-                'streaming_extraction': True,
-                'total_files_created': streaming_result['total_files_created'],
-                'files_by_section': streaming_result['files_by_section'],
-                'all_files': streaming_result['all_files']
-            }
+        # Process chunk with detailed summary
+        print(f"[PROCESSING] Using detailed summary generation for chunk {chunk_index}")
+        
+        summary_result = process_chunk_with_summary(chunk_content, bucket_name, output_path, chunk_index)
+        
+        if summary_result['status'] == 'error':
+            error_message = f"Error in summary generation for chunk {chunk_index}: {summary_result['error']}"
+            print(f"[ERROR] {error_message}")
+            return {'status': 'error', 'error': error_message}
+        
+        return {
+            'status': 'success',
+            'job_id': job_id,
+            'chunk_index': chunk_index,
+            'total_chunks': total_chunks,
+            'summary_key': summary_result['summary_key'],
+            'summary_length': summary_result['summary_length'],
+            'processing_type': 'detailed_summary'
+        }
         
     except Exception as e:
         error_message = f"Error processing chunk: {str(e)}"
